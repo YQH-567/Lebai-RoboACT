@@ -76,5 +76,6 @@ outputs/
 .conda/
 .cache/
 smolvla_lebai/pretrained/
-smolvla/
+#/smolvla/
+GEMINI.md
 

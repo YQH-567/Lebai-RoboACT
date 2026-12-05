@@ -376,3 +376,72 @@ ACT 自主执行
 重新推理并交还控制权
 
 #### 5.5.3训练与对照
+
+---
+
+## 6. SmolVLA 微调与闭环评估（25Hz / 31D）
+
+> 详细调试记录保存在 [GEMINI.md](./GEMINI.md)，新代码统一整理在 [scripts/smolvla/](./scripts/smolvla/) 下（旧目录 `smolvla_lebai/` 仅保留预训练基座权重，旧脚本已弃用）。
+
+### 6.1 配置要点（与 ACT 实验 5 公平对比）
+- **同一份数据**：直接使用 `datasets/lerobot/lebai_lm3_pick_place_25hz_noobject_position`（25 Hz、双 RGB + 31D 本体状态，**无物体坐标真值**，160 train / 40 val），语言指令固定为 `Pick up the cube and place it into the tray.`。
+- **独立环境**：训练/推理用 `.conda/smolvla_lebai`（在 `env_act` 基础上加装 `transformers` 与 `num2words`），仿真仍用 `env_isaaclab`，双进程通信互不冲突。
+- **关键训练参数**（`scripts/smolvla/train_smolvla_25hz.yaml`）：
+  - 基座 `lerobot/smolvla_base`（总参 450M，冻结视觉与 VLM 仅微调 **100M Action Expert** + `state_proj`）
+  - `batch_size=16`、`bf16`、`steps=20000`（320,000 样本 ≈ 11.5 epoch，峰值显存仅 **4.52 GB**，耗时 2h 36m）
+  - `chunk_size=50`（2.0s），学习率 `1e-4 → 2.5e-6`（warmup 1000 步 + 余弦退火）
+  - *（旧版失败根因：仅 `bs=1` 训 1000 步严重欠训练，且 `n_action_steps=10` 过短 + 评估截断在 95 步）*
+
+### 6.2 常用命令
+```bash
+cd ~/isaac_space_01/act_manipulation
+
+# 1. 启动微调（自动复用本地离线缓存，每 5000 步存一次 checkpoint）
+bash scripts/smolvla/train_smolvla_25hz.sh
+
+# 2. 查看 Trackio 训练曲线
+HF_HOME=$PWD/.cache/huggingface .conda/smolvla_lebai/bin/trackio show --project lebai_smolvla_25hz
+
+# 3. 验证集离线误差检查（40 集 val）
+.conda/smolvla_lebai/bin/python scripts/smolvla/eval_smolvla_offline.py \
+  --checkpoint outputs/train/smolvla_lebai_25hz_31d/checkpoints/020000/pretrained_model --episodes 40
+
+# 4. Isaac Lab 闭环评估（在 env_isaaclab 环境下运行，支持 --action-steps 扫参）
+conda activate env_isaaclab
+python scripts/smolvla/eval_smolvla_isaaclab.py \
+  --checkpoint outputs/train/smolvla_lebai_25hz_31d/checkpoints/020000/pretrained_model \
+  --action-steps 35 --num-episodes 100 --seed 2026 \
+  --output-dir outputs/eval/smolvla_25hz_31d_20k_n35_test100 --headless
+```
+
+### 6.3 实验结果（训练收敛 + 闭环对比）
+
+**① 离线验证（40 集 val，训练 loss 最终降至 `0.005`）：**
+
+| Checkpoint | 全阶段 XYZ MAE | 旋转误差 | 夹爪切换窗口准确率 |
+|---|---:|---:|---:|
+| 旧版 `1k (bs=1)` | 34.33 mm | 7.33° | 59.06% |
+| 新版 `005000` | 11.39 mm | 0.66° | 94.56% |
+| 新版 `010000` | 6.52 mm | 0.40° | 96.00% |
+| 新版 `020000` | **3.83 mm** | **0.17°** | **97.00%** |
+
+**② Isaac Lab 闭环评估（`020000` 检查点，`bf16`，与 ACT 实验 5 同环境同判据）：**
+
+- 20 集 `n_action_steps` 扫参（固定种子 `2026`）：
+  `15 → 55%` | `20 → 80%` | `25 → 75%` | `30 → 85%` | **`35 → 90%`** | `40 → 80%` | `45 → 80%` | `50 → 75%`
+- 100 集正式基准对比（25 Hz / 31D，无物体位置真值）：
+
+| 模型 | 参数与设定 | 最优 `n_action_steps` | 100 集成功率 | 均摊推理延迟 |
+|---|---|---:|---:|---:|
+| ACT（实验 5） | `chunk=75`, `bs=8`, 60k 步 | 45 (1.8s) | **92%** (92/100) | — |
+| **SmolVLA（本次）** | `chunk=50`, `bs=16`, 20k 步（仅训 Expert） | **35 (1.4s)** | **81%** (81/100) | **4.80 ms/步** |
+
+25Hz的数据，--action-steps 35下，smolvla的评估结果视频,其实我感觉有点抖，比初始的ACT好像要抖一点
+
+<img src="./docx/smolvla在25HZ相机数据下的微调结果.gif" width=400>
+
+
+### 6.4 关键结论
+1. **同样受 `n_action_steps` 影响**：执行过短（15 步 = 0.6s）易在专家等待阶段停滞（55%），过长（50 步 = 2.0s）纠偏不足（75%），**30–35 步（1.2–1.4s）表现最优**。
+2. **失败全集中在抓取对准**：100 集测试中抓起后放入托盘成功率达 **81/81（100%）**；全部 19 次失败均为抓取偏离 2–3 cm（近半位于远端 `x > 0.45 m`）。
+3. **后续提分方向**：本次冻结了 VLM 与视觉编码器以换取低显存（4.5 GB），后续可尝试解冻 VLM 语言层（`train_expert_only=false`）或结合 5.5 节的 DAgger / HIL 针对远端抓取纠偏。
